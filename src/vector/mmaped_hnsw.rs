@@ -79,15 +79,34 @@ fn exhaustive_search(
     k: usize,
     row_distance: impl Fn(u32) -> f32,
 ) -> Vec<SearchResult> {
-    let mut out: Vec<SearchResult> = (0..graph.num_points)
-        .map(|id| SearchResult {
-            doc_id: id,
-            distance: row_distance(id),
-        })
+    let hits = (0..graph.num_points)
+        .map(|id| DistId(row_distance(id), id))
         .collect();
-    out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-    out.truncate(k);
-    out
+    top_k(hits, k)
+}
+
+fn top_k(mut hits: Vec<DistId>, k: usize) -> Vec<SearchResult> {
+    hits.sort_unstable();
+    hits.into_iter()
+        .take(k)
+        .map(|DistId(distance, doc_id)| SearchResult { doc_id, distance })
+        .collect()
+}
+
+#[inline]
+fn consider_candidate(
+    hit: DistId,
+    ef: usize,
+    results: &mut BinaryHeap<DistId>,
+    candidates: &mut BinaryHeap<Reverse<DistId>>,
+) {
+    if results.len() < ef || results.peek().is_some_and(|&worst| hit < worst) {
+        candidates.push(Reverse(hit));
+        results.push(hit);
+        if results.len() > ef {
+            results.pop();
+        }
+    }
 }
 
 fn search_graph_dot(
@@ -139,7 +158,6 @@ fn search_graph_dot(
 
     let mut buf = [0u32; FASTSCAN_N];
     let mut dists = [0.0f32; FASTSCAN_N];
-    let mut buf_n = 0usize;
 
     let mut flush = |ids: &[u32],
                      results: &mut BinaryHeap<DistId>,
@@ -156,15 +174,7 @@ fn search_graph_dot(
             &mut dists[..ids.len()],
         );
         for (i, &id) in ids.iter().enumerate() {
-            let d = dists[i];
-            let worst = results.peek().map_or(f32::INFINITY, |r| r.0);
-            if d < worst || results.len() < ef_actual {
-                candidates.push(Reverse(DistId(d, id)));
-                results.push(DistId(d, id));
-                if results.len() > ef_actual {
-                    results.pop();
-                }
-            }
+            consider_candidate(DistId(dists[i], id), ef_actual, results, candidates);
         }
     };
 
@@ -174,6 +184,7 @@ fn search_graph_dot(
             break;
         }
 
+        let mut buf_n = 0;
         for neighbor in graph.neighbors(c_id, 0) {
             if !visited.mark(neighbor) {
                 continue;
@@ -185,21 +196,11 @@ fn search_graph_dot(
                 buf_n = 0;
             }
         }
-    }
-    if buf_n > 0 {
+        // Score every neighbor before choosing the next candidate or stopping the walk.
         flush(&buf[..buf_n], &mut results, &mut candidates);
     }
 
-    let mut out: Vec<SearchResult> = results
-        .into_iter()
-        .map(|DistId(d, id)| SearchResult {
-            doc_id: id,
-            distance: d,
-        })
-        .collect();
-    out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-    out.truncate(k);
-    out
+    top_k(results.into_vec(), k)
 }
 
 fn search_graph(
@@ -247,32 +248,22 @@ fn search_graph(
             if !visited.mark(neighbor) {
                 continue;
             }
-            let d = row_distance(neighbor);
-            let worst = results.peek().map_or(f32::INFINITY, |r| r.0);
-            if d < worst || results.len() < ef_actual {
-                candidates.push(Reverse(DistId(d, neighbor)));
-                results.push(DistId(d, neighbor));
-                if results.len() > ef_actual {
-                    results.pop();
-                }
-            }
+            let hit = DistId(row_distance(neighbor), neighbor);
+            consider_candidate(hit, ef_actual, &mut results, &mut candidates);
         }
     }
 
-    let mut out: Vec<SearchResult> = results
-        .into_iter()
-        .map(|DistId(d, id)| SearchResult {
-            doc_id: id,
-            distance: d,
-        })
-        .collect();
-    out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-    out.truncate(k);
-    out
+    top_k(results.into_vec(), k)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct DistId(f32, u32);
+
+impl PartialEq for DistId {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
 
 impl Eq for DistId {}
 
@@ -317,31 +308,30 @@ mod tests {
     use super::*;
     use crate::vector::turboquant::{codebook_for_dim, encode_flat};
 
-    /// Three isolated points: layer-0 walk from the entry point can only score id 0.
-    fn isolated_three() -> CompactHnswGraph {
-        CompactHnswGraph::new(0, 0, 3, vec![vec![Vec::new()]; 3])
-    }
+    const QUERY: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
+    const ROWS: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], QUERY, [0.0, 0.0, 1.0, 0.0]];
 
-    fn search_isolated(dist: VectorDistance, k: usize) -> Vec<u32> {
-        let dim = 4usize;
-        let flat = [
-            1.0, 0.0, 0.0, 0.0, // 0
-            0.0, 1.0, 0.0, 0.0, // 1 — query
-            0.0, 0.0, 1.0, 0.0, // 2
-        ];
-        let enc = encode_flat(3, dim, &flat);
+    fn search_ids(
+        graph: &CompactHnswGraph,
+        rows: &[[f32; 4]],
+        dist: VectorDistance,
+        k: usize,
+        ef: usize,
+    ) -> Vec<u32> {
+        let dim = QUERY.len();
+        let enc = encode_flat(rows.len(), dim, rows.as_flattened());
         let codebook = codebook_for_dim(enc.padded_dim);
         search(
-            &isolated_three(),
+            graph,
             &enc.packed,
             &enc.renorm,
             &enc.tqplus,
             &codebook,
             dim,
             dist,
-            &[0.0, 1.0, 0.0, 0.0],
+            &QUERY,
             k,
-            1,
+            ef,
         )
         .into_iter()
         .map(|r| r.doc_id)
@@ -349,14 +339,49 @@ mod tests {
     }
 
     #[test]
+    fn partial_batch_neighbors_are_expanded() {
+        // The only path to the exact match is 0 -> 2 -> 1.
+        let graph = CompactHnswGraph::new(
+            0,
+            0,
+            3,
+            vec![vec![vec![2]], vec![vec![2]], vec![vec![0, 1]]],
+        );
+        for dist in [VectorDistance::Cosine, VectorDistance::DotProduct] {
+            assert_eq!(search_ids(&graph, &ROWS, dist, 1, 64), [1]);
+        }
+    }
+
+    #[test]
+    fn ties_prefer_lower_doc_ids_at_admission_and_truncation() {
+        let graph = CompactHnswGraph::new(
+            2,
+            0,
+            3,
+            vec![vec![vec![1, 2]], vec![vec![0, 2]], vec![vec![1, 0]]],
+        );
+        for dist in [
+            VectorDistance::Cosine,
+            VectorDistance::DotProduct,
+            VectorDistance::Euclidean,
+        ] {
+            for (k, ef) in [(1, 1), (2, 2), (2, 64), (3, 64)] {
+                let ids = search_ids(&graph, &[QUERY; 3], dist, k, ef);
+                assert_eq!(ids, &[0, 1, 2][..k], "{dist:?} k={k} ef={ef}");
+            }
+        }
+    }
+
+    #[test]
     fn k_at_least_n_returns_isolated_nodes() {
+        let graph = CompactHnswGraph::new(0, 0, 3, vec![vec![Vec::new()]; 3]);
         for dist in [
             VectorDistance::Cosine,
             VectorDistance::DotProduct,
             VectorDistance::Euclidean,
         ] {
             for k in [3, 10] {
-                let ids = search_isolated(dist, k);
+                let ids = search_ids(&graph, &ROWS, dist, k, 1);
                 assert_eq!(ids.len(), 3, "{dist:?} k={k}");
                 assert_eq!(ids[0], 1, "{dist:?} k={k}: nearest must be the query row");
                 let mut all = ids;

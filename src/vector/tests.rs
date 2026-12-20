@@ -5,6 +5,23 @@ use crate::schema::{Schema, VectorOptions};
 use crate::{Index, IndexWriter};
 
 #[test]
+fn cosine_normalization_preserves_direction_at_extreme_magnitudes() {
+    // Cover both a full SIMD lane group and the scalar tail.
+    for scale in [1e30, 1e-30, 1e-21, f32::MAX, f32::from_bits(1)] {
+        let mut v = [0.0; 9];
+        v[0] = scale;
+        v[8] = -scale;
+        super::io::l2_normalize(&mut v);
+        let expected = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((v[0] - expected).abs() < 1e-6, "scale={scale:e} v={v:?}");
+        assert!((v[8] + expected).abs() < 1e-6, "scale={scale:e} v={v:?}");
+    }
+    let mut zero = [0.0; 9];
+    super::io::l2_normalize(&mut zero);
+    assert_eq!(zero, [0.0; 9]);
+}
+
+#[test]
 fn knn_query_orders_by_similarity() -> crate::Result<()> {
     let mut schema_builder = Schema::builder();
     let emb = schema_builder.add_vector_field("emb", VectorOptions::new(3));

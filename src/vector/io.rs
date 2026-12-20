@@ -227,11 +227,26 @@ pub(crate) fn l2_normalize(v: &mut [f32]) {
             let x = v[i];
             norm_sq += x * x;
         }
-        if norm_sq > 0.0f32 {
+        if norm_sq.is_normal() {
             let inv = 1.0f32 / norm_sq.sqrt();
             for x in v.iter_mut() {
                 *x *= inv;
             }
+        } else {
+            l2_normalize_wide(v);
+        }
+    }
+}
+
+/// Squaring finite f32 components can overflow or underflow. Keep the reciprocal
+/// in f64 too, since even a single nonzero subnormal must normalize to unit length.
+#[cold]
+fn l2_normalize_wide(v: &mut [f32]) {
+    let norm_sq: f64 = v.iter().map(|&x| f64::from(x).powi(2)).sum();
+    if norm_sq > 0.0 {
+        let inv = norm_sq.sqrt().recip();
+        for x in v {
+            *x = (f64::from(*x) * inv) as f32;
         }
     }
 }
@@ -526,7 +541,7 @@ mod simd_impl {
         for i in (full * LANES)..dim {
             norm_sq += v[i] * v[i];
         }
-        if norm_sq > 0.0f32 {
+        if norm_sq.is_normal() {
             let inv_scalar = 1.0f32 / norm_sq.sqrt();
             let inv = F32x::splat(inv_scalar);
             for c in 0..full {
@@ -537,6 +552,8 @@ mod simd_impl {
             for i in (full * LANES)..dim {
                 v[i] *= inv_scalar;
             }
+        } else {
+            super::l2_normalize_wide(v);
         }
     }
 }
